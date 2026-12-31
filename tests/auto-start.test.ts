@@ -61,7 +61,7 @@ const issue = (number: number, over: Partial<StartIssue> = {}): StartIssue => ({
   blockedBy: [],
   ...over,
 });
-const pr = (head: string, base: string, issues: number[]): OpenPr => ({ head, base, issues });
+const pr = (head: string, base: string, issues: number[], fork = false): OpenPr => ({ head, base, issues, fork });
 const order = [2, 3];
 const numbers = (issues: readonly StartIssue[], prs: readonly OpenPr[] = [], options = {}) =>
   planStarts(issues, prs, order, options).starts.map((s) => s.issue);
@@ -96,6 +96,12 @@ describe('planStarts: which issues are startable', () => {
         [pr('feat/1', 'main', [1])],
       ),
     ).toEqual([]);
+  });
+
+  it('does not start an issue somebody already has a fork PR for: the maintainer decides (#604)', () => {
+    const plan = planStarts([issue(1)], [pr('feat/1', 'main', [1], true)], order);
+    expect(plan.starts).toEqual([]);
+    expect(plan.skips).toEqual([{ issue: 1, reason: 'open PR (feat/1)' }]);
   });
 
   it('lists issues without a Size for the one-time comment instead of starting them', () => {
@@ -428,6 +434,23 @@ describe('stackBase: the stack-next rule', () => {
   it('is null when the chain does not reach the default branch', () => {
     expect(stackBase([5], [pr('feat/5-a', 'someone-elses-branch', [5])], 'main')).toBeNull();
     expect(stackBase([5], [pr('a', 'b', [5]), pr('b', 'a', [])], 'main')).toBeNull();
+  });
+});
+
+describe('stackBase: PRs from forks (#604)', () => {
+  it('never stacks on a fork PR', () => {
+    expect(stackBase([1], [pr('feat/1', 'main', [1], true)], 'main')).toBeNull();
+  });
+
+  it("takes this repo's PR when a fork PR closes the same blocker or has the same branch name", () => {
+    const ours = pr('feat/1', 'main', [1]);
+    expect(stackBase([1], [ours, pr('other', 'main', [1], true)], 'main')).toBe('feat/1');
+    expect(stackBase([1], [ours, pr('feat/1', 'gone', [9], true)], 'main')).toBe('feat/1');
+  });
+
+  it('never goes through a fork PR on the way to the default branch', () => {
+    const prs = [pr('feat/2', 'feat/1', [2]), pr('feat/1', 'main', [1], true)];
+    expect(stackBase([2], prs, 'main')).toBeNull();
   });
 });
 

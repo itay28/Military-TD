@@ -44,3 +44,10 @@ describe.each(AGENTS)('%s agent prompt', (prompt, workflow) => {
     expect(rules.some((rule) => rule.test(command))).toBe(true);
   });
 });
+
+// Anyone can open a PR from a fork and link it to an issue (#604).
+describe('which PRs an agent continues (#604)', () => {
+  it.each(['agent-brief.md', 'prompts/implement.md', 'prompts/split.md'])('%s leaves fork PRs out', (file) => {
+    expect(readFileSync(`docs/agents/${file}`, 'utf8')).toContain('from a fork');
+  });
+});

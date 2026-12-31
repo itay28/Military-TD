@@ -30,6 +30,7 @@ const pr = (number: number, issues: number[], over: Partial<IdlePr> = {}): IdleP
   number,
   head: `feat/${number}`,
   base: 'main',
+  fork: false,
   labels: [],
   issues,
   ...over,

@@ -95,6 +95,8 @@ export interface StartIssue {
 export interface OpenPr {
   readonly head: string;
   readonly base: string;
+  /** Its branch is in a fork: anyone can open one, so no agent continues or builds on it (#604). */
+  readonly fork: boolean;
   readonly issues: readonly number[];
 }
 
@@ -134,11 +136,12 @@ export interface StartOptions {
  * The stack-next rule: the branch an issue can start from. With no open blockers, the default
  * branch. Otherwise every open blocker must be closed by an open PR, and those PRs must sit on one
  * chain of branches down to the default branch (other PRs in between are fine); the base is the
- * chain's tip. Null when the issue can't stack.
+ * chain's tip. Null when the issue can't stack. PRs from forks don't count (#604).
  */
 export function stackBase(blockedBy: readonly number[], prs: readonly OpenPr[], defaultBranch: string): string | null {
   if (!blockedBy.length) return defaultBranch;
-  const byHead = new Map(prs.map((pr) => [pr.head, pr]));
+  const own = prs.filter((pr) => !pr.fork);
+  const byHead = new Map(own.map((pr) => [pr.head, pr]));
   // The branches from a PR down to the default branch, or null if the chain breaks or loops.
   const chain = (pr: OpenPr): string[] | null => {
     const branches = [pr.head];
@@ -150,7 +153,7 @@ export function stackBase(blockedBy: readonly number[], prs: readonly OpenPr[], 
   };
   const chains: string[][] = [];
   for (const blocker of blockedBy) {
-    const closing = prs.filter((pr) => pr.issues.includes(blocker));
+    const closing = own.filter((pr) => pr.issues.includes(blocker));
     if (closing.length !== 1) return null;
     const branches = chain(closing[0]!);
     if (!branches) return null;
