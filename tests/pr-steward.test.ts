@@ -1110,6 +1110,73 @@ describe('toStewardPr: base SHA', () => {
   });
 });
 
+// The repo is public: anyone can comment on a PR or open a review thread, but only the maintainer's and the
+// pipeline's own count (#602).
+describe('toStewardPr: whose comments and threads count (#602)', () => {
+  type Node = Parameters<typeof toStewardPr>[0];
+  const by = (login: string, type: string, authorAssociation: string) => ({
+    author: { login, __typename: type },
+    authorAssociation,
+  });
+  const owner = by('itay28', 'User', 'OWNER');
+  const ciReview = by('claude', 'Bot', 'NONE');
+  const others = [
+    by('someone-else', 'User', 'NONE'),
+    by('someone-else', 'User', 'CONTRIBUTOR'),
+    by('claude', 'User', 'NONE'),
+    by('other-app', 'Bot', 'NONE'),
+    { author: null, authorAssociation: 'NONE' },
+  ];
+  const read = (over: Pick<Partial<Node>, 'comments' | 'reviewThreads'>) =>
+    toStewardPr({
+      id: 'PR_1',
+      number: 1,
+      title: 't',
+      body: '',
+      isDraft: false,
+      isCrossRepository: false,
+      baseRefName: 'main',
+      baseRefOid: 'base',
+      baseRef: null,
+      headRefName: 'feat/x',
+      headRefOid: 'head',
+      mergeable: 'MERGEABLE',
+      mergeStateStatus: 'CLEAN',
+      labels: { nodes: [] },
+      reviewThreads: { nodes: [] },
+      closingIssuesReferences: { nodes: [] },
+      comments: { nodes: [] },
+      files: null,
+      recentCommits: { nodes: [] },
+      commits: { nodes: [] },
+      ...over,
+    });
+  const comment = (who: (typeof others)[number], body: string) => ({ ...who, body, createdAt: at(5) });
+  const thread = (who: (typeof others)[number], isResolved = false) => ({ isResolved, comments: { nodes: [who] } });
+
+  it("keeps the maintainer's comments, the CI review and the Actions bot's", () => {
+    const nodes = [owner, ciReview, by('github-actions', 'Bot', 'NONE')].map((who) => comment(who, 'x'));
+    expect(read({ comments: { nodes } }).comments.map((c) => c.author)).toEqual(['itay28', 'claude', 'github-actions']);
+  });
+
+  it("drops everyone else's, whatever they say", () => {
+    const bodies = [`${REVIEW_HEADING}\n\nFindings…`, ROUND_MARKER, DONE_MARKER, STUCK_MARKER, '/approve'];
+    const nodes = others.flatMap((who) => bodies.map((body) => comment(who, body)));
+    expect(read({ comments: { nodes } }).comments).toEqual([]);
+  });
+
+  it('counts the unresolved threads the maintainer or the CI review opened, and no others', () => {
+    const nodes = [thread(owner), thread(ciReview), thread(owner, true), ...others.map((who) => thread(who))];
+    expect(read({ reviewThreads: { nodes } }).unresolvedThreads).toBe(2);
+  });
+
+  it('asks GitHub who opened each thread', () => {
+    expect(PR_QUERY).toMatch(
+      /reviewThreads\(first: 100\) \{ nodes \{ isResolved comments\(first: 1\) \{ nodes \{ author \{ login __typename \} authorAssociation \} \} \} \}/,
+    );
+  });
+});
+
 describe('act', () => {
   const steward: Decision = {
     kind: 'steward',

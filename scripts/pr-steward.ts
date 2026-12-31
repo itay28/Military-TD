@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { classifyFireError, fireRoutine, github, type Fetch, type Routine } from './auto-start.ts';
 import { currentMilestone, graphql, milestoneOrder } from './board-sync.ts';
+import { COMMENT_PAGE, fillCommentWindow, PAGE_INFO, type CommentPage } from './comment-window.ts';
 import { ApiMeter, softFail } from './rate-limit.ts';
 import { autoResolve, type AutoResolveResult } from './auto-resolve.ts';
 import { markerFor } from './failure-report.ts';
@@ -168,6 +169,16 @@ export const DRAFT_IDLE_MS = 60 * 60 * 1000;
 /** Checks that report on bookkeeping, not on the PR's code; the CI review is judged by its comment. */
 const IGNORED_CHECKS = ['board-sync', 'release-issue', 'claude-review', 'pr-steward'];
 const MAINTAINER_ASSOCIATIONS = ['OWNER', 'MEMBER', 'COLLABORATOR'];
+/** The bots the pipeline posts as: the CI review and the Actions. */
+const PIPELINE_BOTS = ['claude', 'github-actions'];
+
+/**
+ * Whether a comment or review thread counts (#602). The repo is public, so anyone can comment on a PR,
+ * but only the maintainer's comments (which the steward and its agents post as) and the pipeline's
+ * bots may start a round, answer one or approve. `toStewardPr` drops the rest, so no rule below sees them.
+ */
+export const isTrusted = (c: Pick<PrComment, 'author' | 'bot' | 'association'>): boolean =>
+  c.bot ? PIPELINE_BOTS.includes(c.author.replace(/\[bot\]$/, '')) : MAINTAINER_ASSOCIATIONS.includes(c.association);
 
 export interface PrComment {
   readonly author: string;
@@ -233,6 +244,7 @@ export interface StewardPr {
   readonly behind: boolean;
   /** Checks on the head commit. */
   readonly checks: readonly Check[];
+  /** Open review threads started by a trusted author (`isTrusted`). */
   readonly unresolvedThreads: number;
   /** The issues it closes: still blocked by open issues, or waiting on an answer (`needs-info`). */
   readonly closes: readonly {
@@ -253,7 +265,7 @@ export interface StewardPr {
   readonly lastCommitAt: string | null;
   /** When the earliest active Update snapshots run for this PR started (#471); its push will fix the red check. */
   readonly snapshotRunSince: string | null;
-  /** Conversation comments, oldest first. */
+  /** Conversation comments by a trusted author (`isTrusted`), oldest first. */
   readonly comments: readonly PrComment[];
 }
 
@@ -1175,6 +1187,15 @@ export function settingsFromEnv(env: Readonly<Record<string, string | undefined>
   return { steward: { url: read('ROUTINE_STEWARD_URL'), token: read('ROUTINE_STEWARD_TOKEN') }, merge };
 }
 
+const AUTHOR = 'author { login __typename } authorAssociation';
+const PR_COMMENTS = `${PAGE_INFO} nodes { ${AUTHOR} body createdAt }`;
+/** The page of a PR's comments before a cursor, when the latest ones aren't enough (#602). */
+const OLDER_COMMENTS_QUERY = `query($owner: String!, $name: String!, $pr: Int!, $before: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $pr) { comments(last: ${COMMENT_PAGE}, before: $before) { ${PR_COMMENTS} } }
+  }
+}`;
+
 // Read every open PR in one call. A milestone's open issues only show whether it is done (only its
 // release issue left), so a few are enough: more than that is never done. Reading 100 per
 // milestone was most of this query's cost, run on every CI result and comment (#293).
@@ -1192,14 +1213,14 @@ export const PR_QUERY = `query($owner: String!, $name: String!) {
         id number title body isDraft isCrossRepository baseRefName baseRefOid headRefName headRefOid mergeable mergeStateStatus
         baseRef { target { oid } }
         labels(first: 20) { nodes { name } }
-        reviewThreads(first: 100) { nodes { isResolved } }
+        reviewThreads(first: 100) { nodes { isResolved comments(first: 1) { nodes { ${AUTHOR} } } } }
         closingIssuesReferences(first: 10) {
           nodes {
             number labels(first: 20) { nodes { name } } issueDependenciesSummary { blockedBy } milestone { number title }
             projectItems(first: 5) { nodes { priority: fieldValueByName(name: "Priority") { ... on ProjectV2ItemFieldSingleSelectValue { name } } } }
           }
         }
-        comments(last: 100) { nodes { author { login __typename } authorAssociation body createdAt } }
+        comments(last: ${COMMENT_PAGE}) { ${PR_COMMENTS} }
         files(first: 100) { totalCount nodes { path changeType } }
         recentCommits: commits(last: 20) { nodes { commit { committedDate parents { totalCount } } } }
         commits(last: 1) {
@@ -1232,6 +1253,22 @@ interface ContextNode {
   state?: string;
 }
 
+interface AuthorNode {
+  author: { login: string; __typename: string } | null;
+  authorAssociation: string;
+}
+interface CommentNode extends AuthorNode {
+  body: string;
+  createdAt: string;
+}
+
+/** Who wrote a comment, as `isTrusted` reads it. */
+const authorOf = (node: AuthorNode) => ({
+  author: node.author?.login ?? '',
+  bot: node.author?.__typename === 'Bot',
+  association: node.authorAssociation,
+});
+
 interface PrNode {
   id: string;
   number: number;
@@ -1248,7 +1285,7 @@ interface PrNode {
   mergeable: StewardPr['mergeable'];
   mergeStateStatus: string;
   labels: { nodes: { name: string }[] };
-  reviewThreads: { nodes: { isResolved: boolean }[] };
+  reviewThreads: { nodes: { isResolved: boolean; comments: { nodes: AuthorNode[] } }[] };
   closingIssuesReferences: {
     nodes: {
       number: number;
@@ -1258,14 +1295,7 @@ interface PrNode {
       projectItems?: { nodes: { priority: { name?: string } | null }[] } | null;
     }[];
   };
-  comments: {
-    nodes: {
-      author: { login: string; __typename: string } | null;
-      authorAssociation: string;
-      body: string;
-      createdAt: string;
-    }[];
-  };
+  comments: CommentPage<CommentNode>;
   files: ChangedFiles | null;
   recentCommits: { nodes: RecentCommit[] };
   commits: { nodes: { commit: { statusCheckRollup: { contexts: { nodes: ContextNode[] } } | null } }[] };
@@ -1433,7 +1463,9 @@ export function toStewardPr(node: PrNode, snapshotRunSince: string | null = null
     mergeable: node.mergeable,
     behind: node.mergeStateStatus === 'BEHIND',
     checks: (node.commits.nodes[0]?.commit.statusCheckRollup?.contexts.nodes ?? []).map(toCheck),
-    unresolvedThreads: node.reviewThreads.nodes.filter((t) => !t.isResolved).length,
+    unresolvedThreads: node.reviewThreads.nodes.filter(
+      (t) => !t.isResolved && t.comments.nodes.slice(0, 1).some((c) => isTrusted(authorOf(c))),
+    ).length,
     closes: node.closingIssuesReferences.nodes.map((i) => ({
       number: i.number,
       blocked: (i.issueDependenciesSummary?.blockedBy ?? 0) > 0,
@@ -1446,13 +1478,9 @@ export function toStewardPr(node: PrNode, snapshotRunSince: string | null = null
     codeCommittedAt: codeCommittedAt(node.recentCommits.nodes),
     lastCommitAt: node.recentCommits.nodes.at(-1)?.commit.committedDate ?? null,
     snapshotRunSince,
-    comments: node.comments.nodes.map((c) => ({
-      author: c.author?.login ?? '',
-      bot: c.author?.__typename === 'Bot',
-      association: c.authorAssociation,
-      body: c.body,
-      createdAt: c.createdAt,
-    })),
+    comments: node.comments.nodes
+      .map((c) => ({ ...authorOf(c), body: c.body, createdAt: c.createdAt }))
+      .filter(isTrusted),
   };
 }
 
@@ -1494,6 +1522,36 @@ async function readSnapshotRuns(token: string): Promise<Map<number, string>> {
   }
 }
 
+/**
+ * The PRs with older comments added where other people's took up a PR's latest page (#602). A PR where
+ * that didn't work out is left out, so nothing is decided for it. Forks are never stewarded: read as they are.
+ */
+async function withOlderComments(nodes: readonly PrNode[], token: string): Promise<PrNode[]> {
+  const filled: PrNode[] = [];
+  for (const node of nodes) {
+    if (node.isCrossRepository) {
+      filled.push(node);
+      continue;
+    }
+    const comments = await fillCommentWindow(
+      node.comments,
+      (c) => isTrusted(authorOf(c)),
+      async (before) =>
+        (
+          await graphql<{ repository: { pullRequest: Pick<PrNode, 'comments'> } }>(token, OLDER_COMMENTS_QUERY, {
+            owner: 'itay28',
+            name: 'Military-TD',
+            pr: node.number,
+            before,
+          })
+        ).repository.pullRequest.comments,
+    );
+    if (comments) filled.push({ ...node, comments: { nodes: comments } });
+    else console.log(`::warning::#${node.number}: too many comments by others to find its state, so it was left alone`);
+  }
+  return filled;
+}
+
 async function reconcileOpenPrs(token: string, settings: StewardSettings, dryRun: boolean): Promise<void> {
   const { repository } = await graphql<PrData>(token, PR_QUERY, { owner: 'itay28', name: 'Military-TD' });
   const { nodes, totalCount } = repository.pullRequests;
@@ -1528,7 +1586,7 @@ async function reconcileOpenPrs(token: string, settings: StewardSettings, dryRun
   };
   const snapshotRuns = await readSnapshotRuns(token);
   const prs = await Promise.all(
-    nodes.map(async (node) =>
+    (await withOlderComments(nodes, token)).map(async (node) =>
       settleMergeability(
         await withRenameSources(toStewardPr(node, snapshotRuns.get(node.number) ?? null), token),
         token,

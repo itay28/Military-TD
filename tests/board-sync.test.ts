@@ -328,7 +328,7 @@ describe('retryQuery', () => {
   it("asks for each issue's comments, and its PR's last comment and commit when it has one", () => {
     const query = retryQuery([{ issue: 12 }, { issue: 34, pr: 56 }]);
     expect(query).toContain(
-      'i0: issue(number: 12) { comments(last: 100) { nodes { body createdAt author { login } } } }',
+      'i0: issue(number: 12) { comments(last: 100) { pageInfo { hasPreviousPage startCursor } nodes { body createdAt author { login } } } }',
     );
     expect(query).toContain('i1: issue(number: 34)');
     expect(query).toContain(
