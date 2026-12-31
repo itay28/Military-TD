@@ -67,6 +67,8 @@ export interface IdlePr {
   readonly number: number;
   readonly head: string;
   readonly base: string;
+  /** From a fork: never a stack's base (#604). */
+  readonly fork: boolean;
   readonly labels: readonly string[];
   readonly issues: readonly number[];
 }

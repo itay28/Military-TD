@@ -31,13 +31,6 @@ const AGENTS = [
   ['size', 'size-issue'],
 ] as const;
 
-// Anyone can open a PR from a fork and link it to an issue (#604).
-describe('which PRs an agent continues (#604)', () => {
-  it.each(['agent-brief.md', 'prompts/implement.md', 'prompts/split.md'])('%s leaves fork PRs out', (file) => {
-    expect(readFileSync(`docs/agents/${file}`, 'utf8')).toContain('from a fork');
-  });
-});
-
 describe.each(AGENTS)('%s agent prompt', (prompt, workflow) => {
   const rules = allowedBash(readFileSync(`.github/workflows/${workflow}.yml`, 'utf8'));
   const commands = commandsOf(readFileSync(`docs/agents/prompts/${prompt}.md`, 'utf8'));
@@ -49,5 +42,12 @@ describe.each(AGENTS)('%s agent prompt', (prompt, workflow) => {
 
   it.each(commands)('allows `%s`', (command) => {
     expect(rules.some((rule) => rule.test(command))).toBe(true);
+  });
+});
+
+// Anyone can open a PR from a fork and link it to an issue (#604).
+describe('which PRs an agent continues (#604)', () => {
+  it.each(['agent-brief.md', 'prompts/implement.md', 'prompts/split.md'])('%s leaves fork PRs out', (file) => {
+    expect(readFileSync(`docs/agents/${file}`, 'utf8')).toContain('from a fork');
   });
 });
