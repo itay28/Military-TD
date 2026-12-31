@@ -61,6 +61,8 @@ export interface PullRequest {
   readonly state: 'OPEN' | 'CLOSED' | 'MERGED';
   /** The branch it targets: `main`, or a parent PR's branch for a stacked PR. */
   readonly base: string;
+  /** Its branch is in a fork, so anyone may have opened it (#604). */
+  readonly fork: boolean;
   readonly issues: readonly number[];
 }
 
@@ -150,6 +152,8 @@ export function currentMilestone(milestones: readonly Milestone[]): number | nul
  * assignee is stale (a session left it, #560): it follows the Ready rule too.
  * A PR merged into the default branch leaves the card alone: GitHub closes the issue and moves it to Done,
  * and a run that read the board before the close must not overwrite that (#258).
+ * An open PR from a fork doesn't move the card (#604): anyone can open one, and the card's Status decides
+ * how many agents may run.
  */
 export function desiredStatus(
   issue: BoardIssue,
@@ -159,10 +163,11 @@ export function desiredStatus(
 ): CardStatus | undefined {
   if (issue.tracker || issue.status === 'Done') return undefined;
   if (prs.some((pr) => pr.state === 'MERGED' && pr.base === defaultBranch)) return undefined;
-  const inReview = prs.some(
+  const counted = prs.filter((pr) => !(pr.fork && pr.state === 'OPEN'));
+  const inReview = counted.some(
     (pr) => (pr.state === 'OPEN' && !pr.isDraft) || (pr.state === 'MERGED' && pr.base !== defaultBranch),
   );
-  const drafting = prs.some((pr) => pr.state === 'OPEN' && pr.isDraft);
+  const drafting = counted.some((pr) => pr.state === 'OPEN' && pr.isDraft);
   let target: CardStatus | undefined = inReview ? 'In review' : drafting || issue.assigned ? 'In progress' : undefined;
   if (!target) {
     const inScope = issue.milestone === null ? issue.infra : current !== null && issue.milestone === current;
@@ -170,6 +175,14 @@ export function desiredStatus(
     target = startable ? 'Ready' : 'Backlog';
   }
   return target === issue.status ? undefined : target;
+}
+
+/**
+ * The open PR a retried or resumed session continues: one that closes the issue, with its branch in this
+ * repository. A PR from a fork is somebody else's work, so its branch and number never reach an agent (#604).
+ */
+export function ownPr<T extends PullRequest>(prs: readonly T[], issue: number): T | undefined {
+  return prs.find((pr) => pr.state === 'OPEN' && !pr.fork && pr.issues.includes(issue));
 }
 
 /** A move of a stale In progress / In review card back by the Ready rule (#560). */
@@ -358,11 +371,11 @@ interface BoardData {
   };
 }
 
-const PR_FIELDS = `nodes { number isDraft state baseRefName headRefName body labels(first: 20) { nodes { name } } closingIssuesReferences(first: 20) { nodes { number } } }`;
+const PR_FIELDS = `nodes { number isDraft isCrossRepository state baseRefName headRefName body labels(first: 20) { nodes { name } } closingIssuesReferences(first: 20) { nodes { number } } }`;
 
 // Open PRs, the latest merged ones (a stacked PR merged into its parent keeps its issue In review),
 // and the open milestones (for the Ready rule).
-const PR_QUERY = `query($owner: String!, $name: String!) {
+export const PR_QUERY = `query($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
     defaultBranchRef { name }
     milestones(states: OPEN, first: 50) { nodes { number title dueOn } }
@@ -374,6 +387,7 @@ const PR_QUERY = `query($owner: String!, $name: String!) {
 interface PrNode {
   number: number;
   isDraft: boolean;
+  isCrossRepository: boolean;
   state: PullRequest['state'];
   baseRefName: string;
   headRefName: string;
@@ -547,6 +561,7 @@ async function sync(token: string, dryRun: boolean, autoStart: AutoStart | undef
       isDraft: pr.isDraft,
       state: pr.state,
       base: pr.baseRefName,
+      fork: pr.isCrossRepository,
       head: pr.headRefName,
       issues: closingIssues(
         pr.body,
@@ -653,7 +668,7 @@ async function sync(token: string, dryRun: boolean, autoStart: AutoStart | undef
   // Dead implement sessions first (#201): fired again on their branch, keeping the claim and slot.
   const candidates = claimed
     .filter((i) => !i.hold && !i.needsInfo)
-    .map((i) => ({ ...i, pr: openPrs.find((p) => p.issues.includes(i.number)) }))
+    .map((i) => ({ ...i, pr: ownPr(prs, i.number) }))
     .filter((i) => !i.pr || i.pr.isDraft);
   const retryData = candidates.length
     ? (

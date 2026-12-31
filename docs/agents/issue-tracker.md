@@ -88,6 +88,8 @@ When unsure between two levels, pick the bigger Size and the less urgent Priorit
 
 A card left *In progress* or *In review* with no PR and no assignee (a session stopped, a PR was closed) is stale: it follows the same rule back to *Ready* or *Backlog*, and the log line says `(stale: no assignee, no PR)` (#560).
 
+An open PR from a fork doesn't move a card (#604): anyone can open one and link it to an issue, and the card's Status decides how many agents may run. Auto-start still doesn't start an issue with an open fork PR (its log line says `open PR`), so the maintainer decides between that PR and an agent. A dead or answered session is fired again with the `Branch:` and `PR:` of this repository's own PR only (`ownPr`), and a fork PR is never a stack's base (`stackBase`).
+
 The current milestone is the open one with the earliest due date, else the lowest version.
 
 **Stale manual claims (#489, `scripts/stale-claims.ts`):** after the moves, every run (with or without `AUTO_SPAWN`) looks for open issues that are assigned, have no `auto-agent` label, no open PR and no activity for 3 days (issue update, comment, or a commit on a `*/<n>-*` branch), in the current or next milestone or milestone-less `area:infra`. Epics and issues already `needs-you`, `needs-info` or `hold` are skipped. Each one gets, once, a comment (`<!-- stale-claim -->`): "Assigned with no PR and no activity for 3 days. Unassign to let auto-start take it, or carry on.", and `needs-you`, so *Notify* pushes it. *Pipeline idle* lists it under **waiting on you** like any `needs-you` issue. Removing `needs-you` doesn't flag it again; the marker stays.

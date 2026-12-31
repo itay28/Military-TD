@@ -4,9 +4,11 @@ import {
   currentMilestone,
   desiredStatus,
   isStaleMove,
+  ownPr,
   planFieldsFromLabels,
   planFieldUpdates,
   planMoves,
+  PR_QUERY,
   readRetry,
   retryQuery,
   withFieldUpdates,
@@ -40,7 +42,7 @@ describe('closingIssues', () => {
   });
 });
 
-const ready: PullRequest = { isDraft: false, state: 'OPEN', base: 'main', issues: [1] };
+const ready: PullRequest = { isDraft: false, state: 'OPEN', base: 'main', fork: false, issues: [1] };
 const draft: PullRequest = { ...ready, isDraft: true };
 const issue = (over: Partial<BoardIssue> = {}): BoardIssue => ({
   number: 1,
@@ -169,6 +171,17 @@ describe('desiredStatus', () => {
     expect(desiredStatus(issue({ status: 'In review', assigned: true }), [merged], 'main')).toBeUndefined();
     expect(desiredStatus(issue({ status: 'In review' }), [merged, draft], 'main')).toBeUndefined();
     expect(desiredStatus(issue({ status: 'In progress' }), [ready, merged], 'main')).toBeUndefined();
+  });
+
+  it('ignores an open PR from a fork, draft or ready, but not a merged one (#604)', () => {
+    for (const pr of [ready, draft]) {
+      const theirs = { ...pr, fork: true };
+      expect(desiredStatus(issue({ status: 'Backlog' }), [theirs])).toBeUndefined();
+      expect(desiredStatus(issue({ status: 'In progress', assigned: true }), [theirs])).toBeUndefined();
+      expect(desiredStatus(issue({ status: 'In progress', assigned: true }), [theirs, ready])).toBe('In review');
+    }
+    const merged: PullRequest = { ...ready, state: 'MERGED', fork: true };
+    expect(desiredStatus(issue({ status: 'In review' }), [merged], 'main')).toBeUndefined();
   });
 
   it('never moves Done cards or trackers (release issues, epics)', () => {
@@ -324,6 +337,34 @@ describe('withFieldUpdates', () => {
 });
 
 // One GraphQL call for every claimed issue, instead of one each (#293).
+// A retry or resume continues an existing PR: only one whose branch is in this repo (#604).
+describe('ownPr (#604)', () => {
+  const theirs = { ...draft, fork: true, head: 'feat/1-theirs' };
+  const ours = { ...draft, head: 'feat/1-ours' };
+
+  it("finds the issue's open PR from this repo, never one from a fork", () => {
+    expect(ownPr([theirs, ours], 1)).toBe(ours);
+    expect(ownPr([theirs, { ...theirs, isDraft: false }], 1)).toBeUndefined();
+  });
+
+  it("skips closed and merged PRs, and other issues' PRs", () => {
+    expect(
+      ownPr(
+        [
+          { ...ours, state: 'CLOSED' },
+          { ...ours, state: 'MERGED' },
+        ],
+        1,
+      ),
+    ).toBeUndefined();
+    expect(ownPr([ours], 2)).toBeUndefined();
+  });
+
+  it('asks GitHub whether each PR comes from a fork', () => {
+    expect(PR_QUERY.match(/nodes \{ number isDraft isCrossRepository /g)).toHaveLength(2);
+  });
+});
+
 describe('retryQuery', () => {
   it("asks for each issue's comments, and its PR's last comment and commit when it has one", () => {
     const query = retryQuery([{ issue: 12 }, { issue: 34, pr: 56 }]);
