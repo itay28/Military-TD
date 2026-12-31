@@ -3,6 +3,8 @@
 // pure; startIssue and commentNoSize are the only calls with side effects, and take `fetch` so
 // tests can mock it. Run from scripts/board-sync.ts when the repo variable AUTO_SPAWN is `on`.
 
+import { isMaintainerRole } from './comment-window.ts';
+
 const REPO_API = 'https://api.github.com/repos/itay28/Military-TD';
 /** Who claimed issues are assigned to: the agents act through the maintainer's GitHub identity. */
 const MAINTAINER = 'itay28';
@@ -448,11 +450,11 @@ export interface RetryIssue {
   };
 }
 
-/** An issue comment; `author` is the GitHub login, to tell the maintainer's replies from others (#539). */
+/** An issue comment; `association` is its author's role in the repo, to tell the maintainer's replies from others (#539). */
 export interface RetryComment {
   readonly body: string;
   readonly createdAt: string;
-  readonly author?: string;
+  readonly association?: string;
 }
 
 /**
@@ -460,7 +462,7 @@ export interface RetryComment {
  * comments start, restart or stop an agent. Auto-start and the agents post as the maintainer too, so
  * this covers every marker.
  */
-export const isByMaintainer = (c: Pick<RetryComment, 'author'>): boolean => c.author === MAINTAINER;
+export const isByMaintainer = (c: Pick<RetryComment, 'association'>): boolean => isMaintainerRole(c.association);
 
 /** A dead implement session to fire again: the same model and base, continuing its branch and PR. */
 export interface Retry extends Start {

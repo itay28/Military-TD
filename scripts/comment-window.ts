@@ -1,8 +1,19 @@
+// Whose comments count, and reading enough of them (#602).
+//
 // The pipeline keeps its state in comment markers, and reads an issue's or PR's latest COMMENT_PAGE
 // comments. The repo is public, so other people's comments can take up that window (#602). This reads
 // older pages until the window holds as many comments that count as it would without them. Pure apart
 // from `older`, which asks GitHub for the page before a cursor. Used by scripts/board-sync.ts and
 // scripts/pr-steward.ts.
+
+const MAINTAINER_ROLES = ['OWNER', 'MEMBER', 'COLLABORATOR'];
+/**
+ * Whether a comment's author maintains this repo, by the role GitHub gives them (`authorAssociation`), not
+ * by login: a login can change, and somebody else can then take the old one. Agents and workflows post
+ * with the owner's token, so their comments have the owner's role.
+ */
+export const isMaintainerRole = (association: string | undefined): boolean =>
+  association !== undefined && MAINTAINER_ROLES.includes(association);
 
 /** Comments per page: the most GitHub's GraphQL API returns at once. */
 export const COMMENT_PAGE = 100;

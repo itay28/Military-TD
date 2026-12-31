@@ -328,7 +328,7 @@ describe('retryQuery', () => {
   it("asks for each issue's comments, and its PR's last comment and commit when it has one", () => {
     const query = retryQuery([{ issue: 12 }, { issue: 34, pr: 56 }]);
     expect(query).toContain(
-      'i0: issue(number: 12) { comments(last: 100) { pageInfo { hasPreviousPage startCursor } nodes { body createdAt author { login } } } }',
+      'i0: issue(number: 12) { comments(last: 100) { pageInfo { hasPreviousPage startCursor } nodes { body createdAt authorAssociation } } }',
     );
     expect(query).toContain('i1: issue(number: 34)');
     expect(query).toContain(
@@ -356,20 +356,20 @@ describe('retryQuery', () => {
     });
   });
 
-  it("reads each comment's author login, when there is one (#539)", () => {
+  it("reads each comment author's role (#539, #602)", () => {
     const repository = {
       i0: {
         comments: {
           nodes: [
-            { body: '/retry', createdAt: '2026-10-28T00:00:00Z', author: { login: 'itay28' } },
-            { body: 'x', createdAt: '2026-10-28T00:01:00Z', author: null },
+            { body: '/retry', createdAt: '2026-10-28T00:00:00Z', authorAssociation: 'OWNER' },
+            { body: 'x', createdAt: '2026-10-28T00:01:00Z', authorAssociation: 'NONE' },
           ],
         },
       },
     };
     expect(readRetry(repository, 0).comments).toEqual([
-      { body: '/retry', createdAt: '2026-10-28T00:00:00Z', author: 'itay28' },
-      { body: 'x', createdAt: '2026-10-28T00:01:00Z' },
+      { body: '/retry', createdAt: '2026-10-28T00:00:00Z', association: 'OWNER' },
+      { body: 'x', createdAt: '2026-10-28T00:01:00Z', association: 'NONE' },
     ]);
   });
 

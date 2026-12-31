@@ -22,7 +22,6 @@ import {
   retryIssue,
   MAX_AGENTS,
   giveUpIssue,
-  isByMaintainer,
   SPLIT_LABEL,
   SPLIT_PART_LABEL,
   startIssue,
@@ -34,7 +33,7 @@ import {
   isFeatureFreeze,
 } from './auto-start.ts';
 import { flagStale, isStaleExempt, planStaleClaims, readStale, staleQuery, type StaleIssue } from './stale-claims.ts';
-import { COMMENT_PAGE, fillCommentWindow, PAGE_INFO, type CommentPage } from './comment-window.ts';
+import { COMMENT_PAGE, fillCommentWindow, isMaintainerRole, PAGE_INFO, type CommentPage } from './comment-window.ts';
 import { ApiMeter, softFail } from './rate-limit.ts';
 import { giveUpSplit, planSplitRetries, readSplitIssues, retrySplit } from './split-retry.ts';
 import { applyIdle, findIdleIssue, idleReasons, isStarved, planIdle, type IdleIssue } from './pipeline-idle.ts';
@@ -406,7 +405,7 @@ export interface RetryTarget {
   readonly pr?: number;
 }
 
-const RETRY_COMMENTS = `${PAGE_INFO} nodes { body createdAt author { login } }`;
+const RETRY_COMMENTS = `${PAGE_INFO} nodes { body createdAt authorAssociation }`;
 /** The page of an issue's comments before a cursor, when the latest ones aren't enough (#602). */
 const OLDER_COMMENTS_QUERY = `query($owner: String!, $name: String!, $issue: Int!, $before: String!) {
   repository(owner: $owner, name: $name) {
@@ -433,7 +432,7 @@ export function retryQuery(targets: readonly RetryTarget[]): string {
 interface RetryCommentNode {
   body: string;
   createdAt: string;
-  author?: { login: string } | null;
+  authorAssociation?: string;
 }
 interface RetryIssueNode {
   comments: CommentPage<RetryCommentNode>;
@@ -451,7 +450,10 @@ export function readRetry(repository: RetryData, k: number): { comments: RetryCo
   const pr = repository[`p${k}`] as RetryPrNode | null | undefined;
   return {
     comments:
-      issue?.comments.nodes.map(({ author, ...c }) => ({ ...c, ...(author ? { author: author.login } : {}) })) ?? [],
+      issue?.comments.nodes.map(({ authorAssociation: association, ...c }) => ({
+        ...c,
+        ...(association ? { association } : {}),
+      })) ?? [],
     activity: [
       ...(pr?.comments.nodes.map((c) => c.createdAt) ?? []),
       ...(pr?.commits.nodes.map((c) => c.commit.committedDate) ?? []),
@@ -474,7 +476,7 @@ async function withOlderComments(
     if (!node) continue;
     const nodes = await fillCommentWindow(
       node.comments,
-      (c) => isByMaintainer(c.author ? { author: c.author.login } : {}),
+      (c) => isMaintainerRole(c.authorAssociation),
       async (before) =>
         (
           await graphql<{ repository: { issue: RetryIssueNode } }>(token, OLDER_COMMENTS_QUERY, {

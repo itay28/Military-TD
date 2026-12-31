@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { classifyFireError, fireRoutine, github, type Fetch, type Routine } from './auto-start.ts';
 import { currentMilestone, graphql, milestoneOrder } from './board-sync.ts';
-import { COMMENT_PAGE, fillCommentWindow, PAGE_INFO, type CommentPage } from './comment-window.ts';
+import { COMMENT_PAGE, fillCommentWindow, isMaintainerRole, PAGE_INFO, type CommentPage } from './comment-window.ts';
 import { ApiMeter, softFail } from './rate-limit.ts';
 import { autoResolve, type AutoResolveResult } from './auto-resolve.ts';
 import { markerFor } from './failure-report.ts';
@@ -168,7 +168,6 @@ export const SNAPSHOTS_TIMEOUT_MS = 30 * 60 * 1000;
 export const DRAFT_IDLE_MS = 60 * 60 * 1000;
 /** Checks that report on bookkeeping, not on the PR's code; the CI review is judged by its comment. */
 const IGNORED_CHECKS = ['board-sync', 'release-issue', 'claude-review', 'pr-steward'];
-const MAINTAINER_ASSOCIATIONS = ['OWNER', 'MEMBER', 'COLLABORATOR'];
 /** The bots the pipeline posts as: the CI review and the Actions. */
 const PIPELINE_BOTS = ['claude', 'github-actions'];
 
@@ -178,7 +177,7 @@ const PIPELINE_BOTS = ['claude', 'github-actions'];
  * bots may start a round, answer one or approve. `toStewardPr` drops the rest, so no rule below sees them.
  */
 export const isTrusted = (c: Pick<PrComment, 'author' | 'bot' | 'association'>): boolean =>
-  c.bot ? PIPELINE_BOTS.includes(c.author.replace(/\[bot\]$/, '')) : MAINTAINER_ASSOCIATIONS.includes(c.association);
+  c.bot ? PIPELINE_BOTS.includes(c.author.replace(/\[bot\]$/, '')) : isMaintainerRole(c.association);
 
 export interface PrComment {
   readonly author: string;
@@ -352,7 +351,7 @@ function heldByRedMain(pr: StewardPr, decision: Decision, mainRed: MainRed | nul
 
 const isMaintainer = (c: PrComment) =>
   !c.bot &&
-  MAINTAINER_ASSOCIATIONS.includes(c.association) &&
+  isMaintainerRole(c.association) &&
   !AGENT_FOOTERS.some((footer) => c.body.includes(footer)) &&
   !c.body.includes('<!-- pr-steward:');
 const isApproval = (c: PrComment) => isMaintainer(c) && APPROVE_COMMAND.test(c.body.trim());
@@ -1106,7 +1105,7 @@ export function snapshotsRequested(pr: StewardPr): boolean {
   if (pr.fork || pr.labels.includes(HOLD_LABEL)) return false;
   // Only the maintainer's identity (which the steward posts as) can ask: the label starts a workflow that commits.
   const latest = (marker: string) =>
-    lastCommentAt(pr, (c) => !c.bot && MAINTAINER_ASSOCIATIONS.includes(c.association) && c.body.includes(marker));
+    lastCommentAt(pr, (c) => !c.bot && isMaintainerRole(c.association) && c.body.includes(marker));
   const asked = latest(SNAPSHOTS_MARKER);
   return asked > 0 && asked > latest(SNAPSHOTS_STARTED_MARKER);
 }

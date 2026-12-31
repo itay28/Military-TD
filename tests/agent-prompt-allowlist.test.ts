@@ -36,7 +36,7 @@ describe('whose comments an agent follows (#602)', () => {
   const read = (file: string) => readFileSync(`docs/agents/${file}`, 'utf8');
 
   it.each(['agent-brief.md', 'prompts/size.md', 'prompts/split.md'])('%s says whose comments count', (file) => {
-    expect(read(file)).toContain('Only comments by `itay28`');
+    expect(read(file)).toMatch(/`OWNER`, `MEMBER` or `COLLABORATOR`/);
   });
 
   it.each(['implement', 'pr-steward'])('the %s prompt points to that rule in the brief', (prompt) => {
