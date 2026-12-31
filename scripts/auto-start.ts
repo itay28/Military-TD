@@ -3,6 +3,8 @@
 // pure; startIssue and commentNoSize are the only calls with side effects, and take `fetch` so
 // tests can mock it. Run from scripts/board-sync.ts when the repo variable AUTO_SPAWN is `on`.
 
+import { isMaintainerRole } from './comment-window.ts';
+
 const REPO_API = 'https://api.github.com/repos/itay28/Military-TD';
 /** Who claimed issues are assigned to: the agents act through the maintainer's GitHub identity. */
 const MAINTAINER = 'itay28';
@@ -448,12 +450,19 @@ export interface RetryIssue {
   };
 }
 
-/** An issue comment; `author` is the GitHub login, to tell the maintainer's replies from others (#539). */
+/** An issue comment; `association` is its author's role in the repo, to tell the maintainer's replies from others (#539). */
 export interface RetryComment {
   readonly body: string;
   readonly createdAt: string;
-  readonly author?: string;
+  readonly association?: string;
 }
+
+/**
+ * Whether a comment counts (#602). The repo is public, so anyone can comment, but only the maintainer's
+ * comments start, restart or stop an agent. Auto-start and the agents post as the maintainer too, so
+ * this covers every marker.
+ */
+export const isByMaintainer = (c: Pick<RetryComment, 'association'>): boolean => isMaintainerRole(c.association);
 
 /** A dead implement session to fire again: the same model and base, continuing its branch and PR. */
 export interface Retry extends Start {
@@ -480,19 +489,21 @@ export const firedComment = (start: Start, sessionUrl?: string) =>
  * A session gets MAX_FIRES fires since the latest done marker; after that it gives up, once (#303).
  * Also the answered questions (#319): a done marker after the latest fire, no ready PR, `needs-info`
  * off and a maintainer comment after it is resumed at once (`resume`), with a fresh fire count.
+ * Only the maintainer's comments are read, markers included (#602, `isByMaintainer`).
  */
 export function planRetries(issues: readonly RetryIssue[], now: number, idleMs = RETRY_IDLE_MS): Retry[] {
   const retries: Retry[] = [];
   for (const i of issues) {
     if (!i.autoAgent || i.hold || i.needsYou || i.needsInfo || (i.pr && !i.pr.draft)) continue;
-    const firedAt = i.comments.findLastIndex((c) => c.body.includes(FIRED_MARKER));
+    const comments = i.comments.filter(isByMaintainer);
+    const firedAt = comments.findLastIndex((c) => c.body.includes(FIRED_MARKER));
     if (firedAt < 0) continue;
     // A reset (#539) is a maintainer's restart: it counts as a new fire, and fires at once.
-    const resetAt = i.comments.findLastIndex((c) => c.body.includes(RESET_MARKER));
-    const sinceFire = i.comments.slice(Math.max(firedAt, resetAt));
+    const resetAt = comments.findLastIndex((c) => c.body.includes(RESET_MARKER));
+    const sinceFire = comments.slice(Math.max(firedAt, resetAt));
     if (sinceFire.some((c) => c.body.includes(GIVE_UP_MARKER))) continue;
-    const meta = FIRE_META.exec(i.comments[firedAt]!.body);
-    const resetModel = resetAt > firedAt ? RESET_MODEL.exec(i.comments[resetAt]!.body)?.[1] : undefined;
+    const meta = FIRE_META.exec(comments[firedAt]!.body);
+    const resetModel = resetAt > firedAt ? RESET_MODEL.exec(comments[resetAt]!.body)?.[1] : undefined;
     const model = resetModel ?? meta?.[1];
     if (model !== 'sonnet' && model !== 'opus') continue;
     const target: Retry = {
@@ -509,18 +520,18 @@ export function planRetries(issues: readonly RetryIssue[], now: number, idleMs =
       // The session ended on purpose. With no ready PR (skipped above), that was a `needs-info`
       // question (#319): once it's off and the maintainer commented after the done marker, fire again
       // at once. Comments with a hidden marker are automation's, not an answer.
-      const doneAt = i.comments.findLastIndex((c) => c.body.includes(DONE_MARKER));
-      if (i.comments.slice(doneAt + 1).some((c) => !c.body.includes('<!--'))) retries.push({ ...target, resume: true });
+      const doneAt = comments.findLastIndex((c) => c.body.includes(DONE_MARKER));
+      if (comments.slice(doneAt + 1).some((c) => !c.body.includes('<!--'))) retries.push({ ...target, resume: true });
       continue;
     }
-    const times = [...i.comments.map((c) => c.createdAt), ...(i.pr?.activity ?? [])].map(Date.parse);
+    const times = [...comments.map((c) => c.createdAt), ...(i.pr?.activity ?? [])].map(Date.parse);
     const idle = now - Math.max(...times);
     if (Number.isNaN(idle) || idle < idleMs) continue;
     const lastDone = Math.max(
-      i.comments.findLastIndex((c) => c.body.includes(DONE_MARKER)),
+      comments.findLastIndex((c) => c.body.includes(DONE_MARKER)),
       resetAt,
     );
-    const fires = i.comments.slice(lastDone + 1).filter((c) => c.body.includes(FIRED_MARKER)).length;
+    const fires = comments.slice(lastDone + 1).filter((c) => c.body.includes(FIRED_MARKER)).length;
     retries.push({
       ...target,
       ...(fires >= MAX_FIRES ? { giveUp: i.splitPart ? ('handoff' as const) : ('split' as const) } : {}),
@@ -612,13 +623,12 @@ export function planRestarts(issues: readonly RetryIssue[]): Restart[] {
   const restarts: Restart[] = [];
   for (const i of issues) {
     if (!i.autoAgent || !i.needsYou || i.hold) continue;
-    const handedAt = i.comments.findLastIndex((c) => c.body.includes(HANDOFF_MARKER));
+    const comments = i.comments.filter(isByMaintainer);
+    const handedAt = comments.findLastIndex((c) => c.body.includes(HANDOFF_MARKER));
     if (handedAt < 0) continue; // needs-you set by hand: an old "try again" in the thread isn't a restart
-    const reply = i.comments
+    const reply = comments
       .slice(handedAt + 1)
-      .filter(
-        (c) => c.author === MAINTAINER && !c.body.includes('<!--') && !c.body.includes('Generated by [Claude Code]'),
-      )
+      .filter((c) => !c.body.includes('<!--') && !c.body.includes('Generated by [Claude Code]'))
       .map((c) => parseRestartCommand(c.body))
       .findLast((command) => command !== undefined);
     if (reply)

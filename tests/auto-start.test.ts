@@ -804,9 +804,17 @@ const ago = (minutes: number) => new Date(NOW - minutes * 60 * 1000).toISOString
 const fired = (minutes: number, model = 'opus', base = 'main') => ({
   body: firedComment({ issue: 7, base, model: model as 'opus' | 'sonnet' }),
   createdAt: ago(minutes),
+  association: 'OWNER',
 });
-const done = (minutes: number) => ({ body: `PR ready.\n\n${DONE_MARKER}`, createdAt: ago(minutes) });
-const said = (minutes: number) => ({ body: 'Tests red.', createdAt: ago(minutes) });
+// Auto-start and the agents post through the maintainer's GitHub identity.
+const byMaintainer = (body: string, minutes: number) => ({ body, createdAt: ago(minutes), association: 'OWNER' });
+const byOther = (body: string, minutes: number, association = 'NONE') => ({
+  body,
+  createdAt: ago(minutes),
+  association,
+});
+const done = (minutes: number) => byMaintainer(`PR ready.\n\n${DONE_MARKER}`, minutes);
+const said = (minutes: number) => byMaintainer('Tests red.', minutes);
 const claimed = (over: Partial<RetryIssue> = {}): RetryIssue => ({
   number: 7,
   autoAgent: true,
@@ -892,18 +900,15 @@ describe('planRetries: one retry, then give up (#303)', () => {
   });
 
   it('does nothing more once it gave up', () => {
-    const gaveUp = { body: `Split it.\n\n${GIVE_UP_MARKER}`, createdAt: ago(100) };
+    const gaveUp = byMaintainer(`Split it.\n\n${GIVE_UP_MARKER}`, 100);
     expect(plan({ comments: [fired(300), fired(200), gaveUp] })).toEqual([]);
   });
 });
 
 describe('planRetries: resume an answered question (#319)', () => {
-  const question = (minutes: number) => ({ body: `Option A or B?\n\n${DONE_MARKER}`, createdAt: ago(minutes) });
-  const answer = (minutes: number) => ({ body: 'B', createdAt: ago(minutes) });
-  const bot = (minutes: number) => ({
-    body: `Asked the sizing agent.\n\n<!-- size-issue:requested -->`,
-    createdAt: ago(minutes),
-  });
+  const question = (minutes: number) => byMaintainer(`Option A or B?\n\n${DONE_MARKER}`, minutes);
+  const answer = (minutes: number) => byMaintainer('B', minutes);
+  const bot = (minutes: number) => byMaintainer('Asked the sizing agent.\n\n<!-- size-issue:requested -->', minutes);
   const plan = (over: Partial<RetryIssue>) => planRetries([claimed(over)], NOW);
 
   it('fires the same model on the same base at once when the maintainer answered', () => {
@@ -940,6 +945,42 @@ describe('planRetries: resume an answered question (#319)', () => {
   it('says so in the fire text', () => {
     expect(retryText({ issue: 7, base: 'main', model: 'opus', resume: true })).toContain('question was answered');
     expect(retryText({ issue: 7, base: 'main', model: 'opus' })).not.toContain('Resume');
+  });
+});
+
+// The repo is public: anyone can comment, but only the maintainer's comments drive the agents (#602).
+describe("planRetries: only the maintainer's comments count (#602)", () => {
+  const plan = (comments: RetryIssue['comments']) => planRetries([claimed({ comments })], NOW);
+  const question = byMaintainer(`Option A or B?\n\n${DONE_MARKER}`, 290);
+
+  it('does not take anyone else for the answer to a question', () => {
+    expect(plan([fired(300), question, byOther('B', 1)])).toEqual([]);
+    expect(plan([fired(300), question, { body: 'B', createdAt: ago(1) }])).toEqual([]);
+    expect(plan([fired(300), question, byOther('A', 5), byMaintainer('B', 1)])).toMatchObject([{ resume: true }]);
+  });
+
+  it('goes by the role GitHub gives the author, so a renamed account keeps counting', () => {
+    const answeredBy = (association: string) => plan([fired(300), question, byOther('B', 1, association)]);
+    for (const role of ['OWNER', 'MEMBER', 'COLLABORATOR']) expect(answeredBy(role)).toHaveLength(1);
+    for (const role of ['CONTRIBUTOR', 'FIRST_TIME_CONTRIBUTOR', 'FIRST_TIMER', 'MANNEQUIN', 'NONE'])
+      expect(answeredBy(role)).toEqual([]);
+  });
+
+  it.each([
+    ['fired', firedComment({ issue: 7, base: 'other', model: 'opus' })],
+    ['reset', RESET_MARKER],
+    ['done', DONE_MARKER],
+    ['give-up', GIVE_UP_MARKER],
+  ])("ignores a %s marker in anyone else's comment", (_name, body) => {
+    const finished = [fired(300), question];
+    expect(plan([...finished, byOther(body, 200)])).toEqual([]);
+    const dead = [fired(300)];
+    expect(plan([...dead, byOther(body, 200)])).toEqual(plan(dead));
+    expect(plan([byOther(body, 200)])).toEqual([]);
+  });
+
+  it("does not count anyone else's comment as the session's activity", () => {
+    expect(plan([fired(120), byOther('Nice!', 5)])).toEqual(plan([fired(120)]));
   });
 });
 
@@ -1052,11 +1093,12 @@ describe('parseRestartCommand (#539)', () => {
 });
 
 describe('planRestarts (#539)', () => {
-  const stuck = (minutes: number) => ({
-    body: `Gave up.\n\n${HANDOFF_MARKER}\n${GIVE_UP_MARKER}`,
+  const stuck = (minutes: number) => byMaintainer(`Gave up.\n\n${HANDOFF_MARKER}\n${GIVE_UP_MARKER}`, minutes);
+  const reply = (minutes: number, body = '/retry', association = 'OWNER') => ({
+    body,
     createdAt: ago(minutes),
+    association,
   });
-  const reply = (minutes: number, body = '/retry', author = 'itay28') => ({ body, createdAt: ago(minutes), author });
   const handed = (over: Partial<RetryIssue> = {}) =>
     claimed({ needsYou: true, comments: [fired(300), fired(200), stuck(100), reply(10)], ...over });
 
@@ -1079,8 +1121,8 @@ describe('planRestarts (#539)', () => {
   it('ignores a reply from anyone else, or one signed as Claude, or one with a hidden marker', () => {
     const only = (comment: ReturnType<typeof reply>) =>
       planRestarts([handed({ comments: [fired(300), stuck(100), comment] })]);
-    expect(only(reply(10, '/retry', 'someone-else'))).toEqual([]);
-    expect(only({ ...reply(10), author: undefined } as never)).toEqual([]);
+    expect(only(reply(10, '/retry', 'CONTRIBUTOR'))).toEqual([]);
+    expect(only({ ...reply(10), association: undefined } as never)).toEqual([]);
     expect(only(reply(10, '/retry\n\n---\n_Generated by [Claude Code](https://claude.ai/code)_'))).toEqual([]);
     expect(only(reply(10, '/retry <!-- auto-start:fired -->'))).toEqual([]);
   });
@@ -1092,6 +1134,12 @@ describe('planRestarts (#539)', () => {
     expect(planRestarts([handed({ hold: true })])).toEqual([]);
   });
 
+  it("ignores a hand-off marker in anyone else's comment (#602)", () => {
+    const theirs = byOther(HANDOFF_MARKER, 5);
+    expect(planRestarts([handed({ comments: [fired(300), stuck(100), reply(10), theirs] })])).toHaveLength(1);
+    expect(planRestarts([handed({ comments: [fired(300), byOther(HANDOFF_MARKER, 100), reply(10)] })])).toEqual([]);
+  });
+
   it('uses the latest command after the hand-off', () => {
     const comments = [fired(300), stuck(100), reply(20, '/split'), reply(10, '/retry')];
     expect(planRestarts([handed({ comments })])).toEqual([{ issue: 7, split: false }]);
@@ -1099,11 +1147,9 @@ describe('planRestarts (#539)', () => {
 });
 
 describe('a reset after a give-up makes the issue startable again (#539)', () => {
-  const reset = (minutes: number, model?: string) => ({
-    body: `Restarting.\n\n${RESET_MARKER}${model ? `\n<!-- auto-start:reset model=${model} -->` : ''}`,
-    createdAt: ago(minutes),
-  });
-  const gaveUp = { body: `x\n${GIVE_UP_MARKER}`, createdAt: ago(100) };
+  const reset = (minutes: number, model?: string) =>
+    byMaintainer(`Restarting.\n\n${RESET_MARKER}${model ? `\n<!-- auto-start:reset model=${model} -->` : ''}`, minutes);
+  const gaveUp = byMaintainer(`x\n${GIVE_UP_MARKER}`, 100);
 
   it('fires at once, ignoring the give-up marker and the earlier fires', () => {
     const comments = [fired(300, 'sonnet'), fired(200, 'sonnet'), gaveUp, reset(1)];

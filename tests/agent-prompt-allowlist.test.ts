@@ -31,6 +31,20 @@ const AGENTS = [
   ['size', 'size-issue'],
 ] as const;
 
+// The repo is public, so agents read other people's comments too (#602).
+describe('whose comments an agent follows (#602)', () => {
+  const read = (file: string) => readFileSync(`docs/agents/${file}`, 'utf8');
+
+  it.each(['agent-brief.md', 'prompts/size.md', 'prompts/split.md'])('%s says whose comments count', (file) => {
+    expect(read(file)).toMatch(/`OWNER`, `MEMBER` or `COLLABORATOR`/);
+  });
+
+  it.each(['implement', 'pr-steward'])('the %s prompt points to that rule in the brief', (prompt) => {
+    expect(read(`prompts/${prompt}.md`)).toContain('**Whose comments count**');
+    expect(read('agent-brief.md')).toContain('## Whose comments count');
+  });
+});
+
 describe.each(AGENTS)('%s agent prompt', (prompt, workflow) => {
   const rules = allowedBash(readFileSync(`.github/workflows/${workflow}.yml`, 'utf8'));
   const commands = commandsOf(readFileSync(`docs/agents/prompts/${prompt}.md`, 'utf8'));

@@ -33,6 +33,7 @@ import {
   isFeatureFreeze,
 } from './auto-start.ts';
 import { flagStale, isStaleExempt, planStaleClaims, readStale, staleQuery, type StaleIssue } from './stale-claims.ts';
+import { COMMENT_PAGE, fillCommentWindow, isMaintainerRole, PAGE_INFO, type CommentPage } from './comment-window.ts';
 import { ApiMeter, softFail } from './rate-limit.ts';
 import { giveUpSplit, planSplitRetries, readSplitIssues, retrySplit } from './split-retry.ts';
 import { applyIdle, findIdleIssue, idleReasons, isStarved, planIdle, type IdleIssue } from './pipeline-idle.ts';
@@ -404,6 +405,14 @@ export interface RetryTarget {
   readonly pr?: number;
 }
 
+const RETRY_COMMENTS = `${PAGE_INFO} nodes { body createdAt authorAssociation }`;
+/** The page of an issue's comments before a cursor, when the latest ones aren't enough (#602). */
+const OLDER_COMMENTS_QUERY = `query($owner: String!, $name: String!, $issue: Int!, $before: String!) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $issue) { comments(last: ${COMMENT_PAGE}, before: $before) { ${RETRY_COMMENTS} } }
+  }
+}`;
+
 /**
  * One query for every claimed issue (#293): each issue's comments as `i<k>`, and its PR's last
  * comment and commit as `p<k>`, where k is its place in the list. One call each cost a request
@@ -412,7 +421,7 @@ export interface RetryTarget {
 export function retryQuery(targets: readonly RetryTarget[]): string {
   const parts = targets.map(
     (t, k) =>
-      `i${k}: issue(number: ${t.issue}) { comments(last: 100) { nodes { body createdAt author { login } } } }` +
+      `i${k}: issue(number: ${t.issue}) { comments(last: ${COMMENT_PAGE}) { ${RETRY_COMMENTS} } }` +
       (t.pr === undefined
         ? ''
         : `\n    p${k}: pullRequest(number: ${t.pr}) { comments(last: 1) { nodes { createdAt } } commits(last: 1) { nodes { commit { committedDate } } } }`),
@@ -420,8 +429,13 @@ export function retryQuery(targets: readonly RetryTarget[]): string {
   return `query($owner: String!, $name: String!) {\n  repository(owner: $owner, name: $name) {\n    ${parts.join('\n    ')}\n  }\n}`;
 }
 
+interface RetryCommentNode {
+  body: string;
+  createdAt: string;
+  authorAssociation?: string;
+}
 interface RetryIssueNode {
-  comments: { nodes: { body: string; createdAt: string; author?: { login: string } | null }[] };
+  comments: CommentPage<RetryCommentNode>;
 }
 interface RetryPrNode {
   comments: { nodes: { createdAt: string }[] };
@@ -436,12 +450,48 @@ export function readRetry(repository: RetryData, k: number): { comments: RetryCo
   const pr = repository[`p${k}`] as RetryPrNode | null | undefined;
   return {
     comments:
-      issue?.comments.nodes.map(({ author, ...c }) => ({ ...c, ...(author ? { author: author.login } : {}) })) ?? [],
+      issue?.comments.nodes.map(({ authorAssociation: association, ...c }) => ({
+        ...c,
+        ...(association ? { association } : {}),
+      })) ?? [],
     activity: [
       ...(pr?.comments.nodes.map((c) => c.createdAt) ?? []),
       ...(pr?.commits.nodes.map((c) => c.commit.committedDate) ?? []),
     ],
   };
+}
+
+/**
+ * The answer with older comments added where other people's took up an issue's latest page (#602). An
+ * issue where that didn't work out reads as one with no comments, so nothing is fired for it.
+ */
+async function withOlderComments(
+  repository: RetryData,
+  targets: readonly RetryTarget[],
+  token: string,
+): Promise<RetryData> {
+  const filled: RetryData = { ...repository };
+  for (const [k, { issue }] of targets.entries()) {
+    const node = repository[`i${k}`] as RetryIssueNode | null | undefined;
+    if (!node) continue;
+    const nodes = await fillCommentWindow(
+      node.comments,
+      (c) => isMaintainerRole(c.authorAssociation),
+      async (before) =>
+        (
+          await graphql<{ repository: { issue: RetryIssueNode } }>(token, OLDER_COMMENTS_QUERY, {
+            owner: OWNER,
+            name: REPO,
+            issue,
+            before,
+          })
+        ).repository.issue.comments,
+    );
+    if (!nodes)
+      console.log(`::warning::#${issue}: too many comments by others to find its state, so auto-start leaves it alone`);
+    filled[`i${k}`] = { comments: { nodes: nodes ?? [] } };
+  }
+  return filled;
 }
 
 /** What auto-start needs beyond a sync: off unless AUTO_SPAWN is `on`. */
@@ -655,14 +705,18 @@ async function sync(token: string, dryRun: boolean, autoStart: AutoStart | undef
     .filter((i) => !i.hold && !i.needsInfo)
     .map((i) => ({ ...i, pr: openPrs.find((p) => p.issues.includes(i.number)) }))
     .filter((i) => !i.pr || i.pr.isDraft);
-  const retryData = candidates.length
-    ? (
-        await graphql<{ repository: RetryData }>(
-          token,
-          retryQuery(candidates.map((i) => ({ issue: i.number, ...(i.pr ? { pr: i.pr.number } : {}) }))),
-          { owner: OWNER, name: REPO },
-        )
-      ).repository
+  const targets = candidates.map((i): RetryTarget => ({ issue: i.number, ...(i.pr ? { pr: i.pr.number } : {}) }));
+  const retryData = targets.length
+    ? await withOlderComments(
+        (
+          await graphql<{ repository: RetryData }>(token, retryQuery(targets), {
+            owner: OWNER,
+            name: REPO,
+          })
+        ).repository,
+        targets,
+        token,
+      )
     : {};
   const retryIssues: RetryIssue[] = candidates.map(({ pr, ...i }, k) => {
     const { comments, activity } = readRetry(retryData, k);
